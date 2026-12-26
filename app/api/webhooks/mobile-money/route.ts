@@ -4,6 +4,11 @@ import {
   verifyFlutterwaveTransaction,
   verifyFlutterwaveWebhookSignature,
 } from "@/lib/flutterwave";
+import {
+  evaluateFlutterwaveVerification,
+  markTransactionFailed,
+  settleSuccessfulTransaction,
+} from "@/lib/payment-settlement";
 
 interface FlutterwaveWebhookPayload {
   event?: string;
@@ -42,12 +47,15 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const txRef = payload.data?.tx_ref;
-  const flwTxId = payload.data?.id;
+  const txRef = typeof payload.data?.tx_ref === "string" ? payload.data.tx_ref.trim() : "";
+  const flwTxId =
+    typeof payload.data?.id === "string" || typeof payload.data?.id === "number"
+      ? payload.data.id
+      : null;
 
-  if (!txRef || !flwTxId) {
+  if (!txRef || txRef.length > 80 || flwTxId === null || String(flwTxId).length === 0) {
     return NextResponse.json(
-      { error: "Webhook payload missing transaction id or tx_ref." },
+      { error: "Webhook payload missing valid transaction id or tx_ref." },
       { status: 400 }
     );
   }
@@ -104,63 +112,59 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const verifiedData = verification.data;
-  const isVerifiedSuccess =
-    verification.status === "success" &&
-    verifiedData?.status === "successful" &&
-    verifiedData?.tx_ref === tx.tx_ref &&
-    verifiedData?.currency === "UGX" &&
-    Number(verifiedData?.amount) >= tx.amount_ugx;
-
+  const outcome = evaluateFlutterwaveVerification(verification, tx);
   const rawJson = JSON.stringify(payload);
 
-  if (!isVerifiedSuccess) {
-    await sql`
-      UPDATE public.transactions
-      SET
-        status = 'failed',
-        flw_tx_id = ${String(flwTxId)},
-        raw_webhook_payload = ${rawJson}::jsonb
-      WHERE id = ${tx.id}::uuid
-    `;
+  if (outcome !== "successful") {
+    if (
+      outcome === "failed" ||
+      payload.data?.status === "failed" ||
+      payload.data?.status === "cancelled"
+    ) {
+      await markTransactionFailed(sql, {
+        txId: tx.id,
+        flwTxId: String(flwTxId),
+        rawPayloadJson: rawJson,
+      });
+      return NextResponse.json({ received: true, status: "failed" });
+    }
 
-    return NextResponse.json({ received: true, status: "failed" });
+    return NextResponse.json({ received: true, status: "pending" });
   }
 
-  await sql.transaction((txn) => [
-    txn`
-      UPDATE public.transactions
-      SET
-        status = 'successful',
-        flw_tx_id = ${String(verifiedData.id)},
-        raw_webhook_payload = ${rawJson}::jsonb
-      WHERE id = ${tx.id}::uuid
-    `,
-    txn`
-      INSERT INTO public.subscriptions (
-        student_id,
-        subject_id,
-        holiday_period_id,
-        transaction_id,
-        status
-      )
-      SELECT
-        ${tx.student_id}::uuid,
-        subj_id,
-        ${tx.holiday_period_id}::uuid,
-        ${tx.id}::uuid,
-        'active'
-      FROM unnest(${tx.subject_ids}::uuid[]) AS subj_id
-      ON CONFLICT (student_id, subject_id, holiday_period_id)
-      DO UPDATE SET
-        transaction_id = excluded.transaction_id,
-        status = 'active'
-    `,
-  ]);
+  const verifiedId = String(verification.data?.id ?? flwTxId);
 
-  return NextResponse.json({
-    received: true,
-    status: "successful",
-    unlockedSubjects: tx.subject_ids.length,
-  });
+  try {
+    const settlement = await settleSuccessfulTransaction(sql, {
+      txId: tx.id,
+      studentId: tx.student_id,
+      holidayPeriodId: tx.holiday_period_id,
+      subjectIds: tx.subject_ids,
+      verifiedFlwTxId: verifiedId,
+      rawPayloadJson: rawJson,
+    });
+
+    if (settlement.conflict) {
+      return NextResponse.json(
+        { error: "Gateway transaction ID already credited or transaction finalized." },
+        { status: 409 }
+      );
+    }
+
+    if (settlement.alreadyProcessed) {
+      return NextResponse.json({ received: true, alreadyProcessed: true });
+    }
+
+    return NextResponse.json({
+      received: true,
+      status: "successful",
+      unlockedSubjects: settlement.unlockedSubjects,
+    });
+  } catch (err) {
+    console.error("Webhook settlement error:", err);
+    return NextResponse.json(
+      { error: "Failed to finalize payment transaction." },
+      { status: 500 }
+    );
+  }
 }

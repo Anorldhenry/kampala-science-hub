@@ -6,15 +6,15 @@ import { initiateUgandaMobileMoneyCharge } from "@/lib/flutterwave";
 import {
   calculateUgxBundlePrice,
   detectUgandaNetwork,
+  getHolidayDiscountConfig,
   normalizeUgandaPhone,
 } from "@/lib/pricing";
 import { checkRateLimit } from "@/lib/rate-limit";
-
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+import { isValidUuid, parseSafeHttpsUrl } from "@/lib/validation";
+import type { MobileNetwork } from "@/types/database";
 
 export async function POST(request: NextRequest) {
-  const auth = await requireApiRole(["student", "teacher", "admin"]);
+  const auth = await requireApiRole(["student", "teacher", "admin"], request);
   if ("error" in auth) return auth.error;
 
   if (!auth.ctx.email) {
@@ -35,11 +35,12 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  let body: { subjectIds?: unknown; phoneNumber?: unknown };
+  let body: { subjectIds?: unknown; phoneNumber?: unknown; network?: unknown };
   try {
     body = (await request.json()) as {
       subjectIds?: unknown;
       phoneNumber?: unknown;
+      network?: unknown;
     };
   } catch {
     return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
@@ -53,11 +54,7 @@ export async function POST(request: NextRequest) {
   }
 
   const uniqueSubjectIds = Array.from(
-    new Set(
-      body.subjectIds.filter(
-        (id): id is string => typeof id === "string" && UUID_REGEX.test(id)
-      )
-    )
+    new Set(body.subjectIds.filter((id): id is string => isValidUuid(id)))
   );
 
   if (
@@ -78,14 +75,29 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  if (
+    body.network !== undefined &&
+    body.network !== "MTN" &&
+    body.network !== "AIRTEL"
+  ) {
+    return NextResponse.json(
+      { error: "Mobile Money network must be 'MTN' or 'AIRTEL'." },
+      { status: 400 }
+    );
+  }
+
   const normalizedPhone = normalizeUgandaPhone(body.phoneNumber);
-  const network = detectUgandaNetwork(body.phoneNumber);
+  const explicitNetwork =
+    body.network === "MTN" || body.network === "AIRTEL"
+      ? (body.network as MobileNetwork)
+      : null;
+  const network = explicitNetwork ?? detectUgandaNetwork(body.phoneNumber);
 
   if (!normalizedPhone || !network) {
     return NextResponse.json(
       {
         error:
-          "Enter a valid MTN (077/078/076) or Airtel (070/075/074) Ugandan phone number.",
+          "Enter a valid Ugandan mobile number (07XXXXXXXX) and select MTN MoMo or Airtel Money.",
       },
       { status: 400 }
     );
@@ -95,14 +107,29 @@ export async function POST(request: NextRequest) {
   const sql = getSql();
 
   const periodRows = await sql`
-    SELECT id::text, name, base_price_ugx, is_active
+    SELECT
+      id::text,
+      name,
+      base_price_ugx,
+      discount_2_percent,
+      discount_3_percent,
+      discount_4_percent,
+      is_active
     FROM public.holiday_periods
     WHERE is_active = true
     LIMIT 1
   `;
 
   const activePeriod = periodRows[0] as
-    | { id: string; name: string; base_price_ugx: number; is_active: boolean }
+    | {
+        id: string;
+        name: string;
+        base_price_ugx: number;
+        discount_2_percent: number;
+        discount_3_percent: number;
+        discount_4_percent: number;
+        is_active: boolean;
+      }
     | undefined;
 
   if (!activePeriod) {
@@ -150,10 +177,11 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // Always recalculate UGX bundle discounts strictly on the server
+  // Always recalculate UGX bundle discounts strictly on the server from DB config
   const quote = calculateUgxBundlePrice(
     activePeriod.base_price_ugx,
-    subjects.length
+    subjects.length,
+    getHolidayDiscountConfig(activePeriod)
   );
 
   const txRef = `KSH-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
@@ -217,6 +245,11 @@ export async function POST(request: NextRequest) {
       `;
     }
 
+    const safeRedirectUrl = parseSafeHttpsUrl(
+      charge.meta?.authorization?.redirect,
+      1024
+    );
+
     return NextResponse.json({
       txRef,
       amountUgx: quote.totalUgx,
@@ -228,7 +261,7 @@ export async function POST(request: NextRequest) {
       status: "pending",
       holidayPeriodName: activePeriod.name,
       subjects: subjects.map((s) => s.name),
-      redirectUrl: charge.meta?.authorization?.redirect ?? null,
+      redirectUrl: safeRedirectUrl,
       message:
         charge.meta?.authorization?.note ||
         `Check your ${network} phone (${normalizedPhone}) and enter your Mobile Money PIN to approve ${quote.totalUgx.toLocaleString(

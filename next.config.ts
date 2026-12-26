@@ -12,6 +12,9 @@ const nextConfig: NextConfig = {
     },
   },
   async headers() {
+    const noIndexHeaders = [
+      { key: "X-Robots-Tag", value: "noindex, nofollow" },
+    ];
     return [
       {
         source: "/(.*)",
@@ -28,6 +31,13 @@ const nextConfig: NextConfig = {
           },
         ],
       },
+      { source: "/admin/:path*", headers: noIndexHeaders },
+      { source: "/teacher/:path*", headers: noIndexHeaders },
+      { source: "/dashboard/:path*", headers: noIndexHeaders },
+      { source: "/checkout/:path*", headers: noIndexHeaders },
+      { source: "/settings/:path*", headers: noIndexHeaders },
+      { source: "/reset-password/:path*", headers: noIndexHeaders },
+      { source: "/api/:path*", headers: noIndexHeaders },
     ];
   },
 };

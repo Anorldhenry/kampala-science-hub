@@ -1,4 +1,18 @@
-import type { MobileNetwork } from "@/types/database";
+import type { HolidayPeriod, MobileNetwork } from "@/types/database";
+
+export const MAX_BUNDLE_DISCOUNT_PERCENT = 95;
+
+export interface BundleDiscountConfig {
+  twoSubjectsPercent: number;
+  threeSubjectsPercent: number;
+  fourSubjectsPercent: number;
+}
+
+export const DEFAULT_BUNDLE_DISCOUNT_CONFIG: BundleDiscountConfig = {
+  twoSubjectsPercent: 10,
+  threeSubjectsPercent: 15,
+  fourSubjectsPercent: 25,
+};
 
 export const BUNDLE_DISCOUNT_RATES: Record<number, number> = {
   1: 0,
@@ -16,13 +30,57 @@ export interface BundleQuote {
   totalUgx: number;
 }
 
+function normalizeDiscountPercent(value: unknown, fallback: number): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > MAX_BUNDLE_DISCOUNT_PERCENT
+  ) {
+    return fallback;
+  }
+  return value;
+}
+
+/**
+ * Extracts validated 2-, 3-, and 4-subject discount percentages from a holiday
+ * period, falling back to platform defaults when omitted.
+ */
+export function getHolidayDiscountConfig(
+  period?:
+    | Partial<
+        Pick<
+          HolidayPeriod,
+          "discount_2_percent" | "discount_3_percent" | "discount_4_percent"
+        >
+      >
+    | null
+): BundleDiscountConfig {
+  return {
+    twoSubjectsPercent: normalizeDiscountPercent(
+      period?.discount_2_percent,
+      DEFAULT_BUNDLE_DISCOUNT_CONFIG.twoSubjectsPercent
+    ),
+    threeSubjectsPercent: normalizeDiscountPercent(
+      period?.discount_3_percent,
+      DEFAULT_BUNDLE_DISCOUNT_CONFIG.threeSubjectsPercent
+    ),
+    fourSubjectsPercent: normalizeDiscountPercent(
+      period?.discount_4_percent,
+      DEFAULT_BUNDLE_DISCOUNT_CONFIG.fourSubjectsPercent
+    ),
+  };
+}
+
 /**
  * Computes the discounted UGX bundle total for 1–4 subjects.
- * Always called on the server during payment initiation regardless of client preview.
+ * One subject always receives 0% discount; 2–4 subjects apply admin-configured
+ * rates. Always called on the server during payment initiation.
  */
 export function calculateUgxBundlePrice(
   basePriceUgx: number,
-  subjectCount: number
+  subjectCount: number,
+  discountConfig: BundleDiscountConfig = DEFAULT_BUNDLE_DISCOUNT_CONFIG
 ): BundleQuote {
   if (subjectCount < 0 || subjectCount > 4 || !Number.isInteger(subjectCount)) {
     throw new Error("Subject count must be an integer between 0 and 4.");
@@ -39,16 +97,33 @@ export function calculateUgxBundlePrice(
     };
   }
 
-  const discountRate = BUNDLE_DISCOUNT_RATES[subjectCount] ?? 0;
+  let discountPercent = 0;
+  if (subjectCount === 2) {
+    discountPercent = normalizeDiscountPercent(
+      discountConfig.twoSubjectsPercent,
+      DEFAULT_BUNDLE_DISCOUNT_CONFIG.twoSubjectsPercent
+    );
+  } else if (subjectCount === 3) {
+    discountPercent = normalizeDiscountPercent(
+      discountConfig.threeSubjectsPercent,
+      DEFAULT_BUNDLE_DISCOUNT_CONFIG.threeSubjectsPercent
+    );
+  } else if (subjectCount === 4) {
+    discountPercent = normalizeDiscountPercent(
+      discountConfig.fourSubjectsPercent,
+      DEFAULT_BUNDLE_DISCOUNT_CONFIG.fourSubjectsPercent
+    );
+  }
+
   const subtotalUgx = basePriceUgx * subjectCount;
-  const discountAmountUgx = Math.round(subtotalUgx * discountRate);
+  const discountAmountUgx = Math.round((subtotalUgx * discountPercent) / 100);
   const totalUgx = subtotalUgx - discountAmountUgx;
 
   return {
     subjectCount,
     basePriceUgx,
     subtotalUgx,
-    discountPercent: Math.round(discountRate * 100),
+    discountPercent,
     discountAmountUgx,
     totalUgx,
   };

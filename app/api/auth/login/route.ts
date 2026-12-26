@@ -8,30 +8,16 @@ import { ensureSchemaReady, getSql } from "@/lib/db";
 import { verifyPassword } from "@/lib/password";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { createSessionToken, SESSION_COOKIE_NAME } from "@/lib/session-token";
+import {
+  getTrustedClientIp,
+  isSafeRelativeRedirectPath,
+  verifySameOriginRequest,
+} from "@/lib/validation";
 import type { UserRole } from "@/types/database";
 
-function getClientIp(request: NextRequest): string {
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    return forwarded.split(",")[0]?.trim() || "unknown";
-  }
-  return request.headers.get("x-real-ip") || "local";
-}
-
 function getSafeRedirect(nextPath: unknown, role: UserRole): string {
-  if (
-    typeof nextPath === "string" &&
-    nextPath.startsWith("/") &&
-    !nextPath.startsWith("//")
-  ) {
-    if (nextPath.startsWith("/admin") && role !== "admin") {
-      return getRoleHomePath(role);
-    }
-    if (
-      nextPath.startsWith("/teacher") &&
-      role !== "teacher" &&
-      role !== "admin"
-    ) {
+  if (isSafeRelativeRedirectPath(nextPath)) {
+    if (nextPath.startsWith("/admin") || nextPath.startsWith("/teacher")) {
       return getRoleHomePath(role);
     }
     return nextPath;
@@ -40,6 +26,13 @@ function getSafeRedirect(nextPath: unknown, role: UserRole): string {
 }
 
 export async function POST(request: NextRequest) {
+  if (!verifySameOriginRequest(request)) {
+    return NextResponse.json(
+      { error: "Cross-origin request rejected." },
+      { status: 403 }
+    );
+  }
+
   if (!isAuthReady()) {
     return NextResponse.json(
       {
@@ -50,7 +43,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const ip = getClientIp(request);
+  const ip = getTrustedClientIp(request);
   const rateLimit = checkRateLimit(`login:${ip}`, 20, 60_000);
   if (!rateLimit.allowed) {
     return NextResponse.json(
@@ -63,6 +56,7 @@ export async function POST(request: NextRequest) {
   }
 
   let body: {
+    identifier?: unknown;
     email?: unknown;
     password?: unknown;
     nextPath?: unknown;
@@ -74,39 +68,67 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
-  const email =
-    typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const rawIdentifier =
+    typeof body.identifier === "string"
+      ? body.identifier
+      : typeof body.email === "string"
+        ? body.email
+        : "";
+  const loginId = rawIdentifier.trim().toLowerCase();
   const password = typeof body.password === "string" ? body.password : "";
 
-  if (!email || !password) {
+  if (!loginId || !password || loginId.length > 254 || password.length > 128) {
     return NextResponse.json(
-      { error: "Email and password are required." },
+      { error: "Valid email/username and password are required." },
       { status: 400 }
     );
   }
 
-  await ensureSchemaReady();
-  const sql = getSql();
-
-  const rows = await sql`
-    SELECT
-      u.id::text AS id,
-      u.email,
-      u.password_hash,
-      p.role
-    FROM public.users u
-    JOIN public.profiles p ON p.id = u.id
-    WHERE lower(u.email) = lower(${email})
-    LIMIT 1
-  `;
-
-  const record = rows[0] as
-    | { id: string; email: string; password_hash: string; role: string }
+  let record:
+    | {
+        id: string;
+        email: string;
+        username: string | null;
+        password_hash: string;
+        session_version: number;
+        role: string;
+      }
     | undefined;
+
+  try {
+    await ensureSchemaReady();
+    const sql = getSql();
+
+    const rows = await sql`
+      SELECT
+        u.id::text AS id,
+        u.email,
+        u.username,
+        u.password_hash,
+        u.session_version,
+        p.role
+      FROM public.users u
+      JOIN public.profiles p ON p.id = u.id
+      WHERE lower(u.email) = lower(${loginId})
+         OR (u.username IS NOT NULL AND lower(u.username) = lower(${loginId}))
+      LIMIT 1
+    `;
+
+    record = rows[0] as typeof record;
+  } catch (err) {
+    console.error("Login database error:", err);
+    return NextResponse.json(
+      {
+        error:
+          "Unable to reach the database right now. Please try signing in again.",
+      },
+      { status: 503 }
+    );
+  }
 
   if (!record || !(await verifyPassword(password, record.password_hash))) {
     return NextResponse.json(
-      { error: "Invalid email or password." },
+      { error: "Invalid credentials. Check your username/email and password." },
       { status: 401 }
     );
   }
@@ -116,13 +138,20 @@ export async function POST(request: NextRequest) {
       ? record.role
       : "student";
 
-  const token = await createSessionToken(record.id);
+  const token = await createSessionToken(
+    record.id,
+    undefined,
+    undefined,
+    record.session_version ?? 1,
+    role
+  );
   const redirectTo = getSafeRedirect(body.nextPath, role);
 
   const response = NextResponse.json({
     user: {
       id: record.id,
       email: record.email,
+      username: record.username,
       role,
     },
     redirectTo,

@@ -6,16 +6,26 @@ import {
   calculateUgxBundlePrice,
   detectUgandaNetwork,
   formatUgx,
+  getHolidayDiscountConfig,
   normalizeUgandaPhone,
 } from "../lib/pricing.ts";
 import { verifyFlutterwaveWebhookSignature } from "../lib/flutterwave.ts";
+import { evaluateFlutterwaveVerification } from "../lib/payment-settlement.ts";
 import { hashPassword, verifyPassword } from "../lib/password.ts";
 import { checkRateLimit } from "../lib/rate-limit.ts";
 import {
   createSessionToken,
   verifySessionToken,
 } from "../lib/session-token.ts";
+import { findOverlappingLiveSession } from "../lib/schedule.ts";
 import { splitSqlStatements } from "../lib/sql-split.ts";
+import {
+  hasValidMediaMagicBytes,
+  isSafeRelativeRedirectPath,
+  isValidDiscountPercent,
+  isValidIsoDate,
+  parseSafeHttpsUrl,
+} from "../lib/validation.ts";
 
 test("UGX bundle discount tiers compute exact totals for 1-4 subjects", () => {
   const base = 35_000;
@@ -142,9 +152,13 @@ test("Security audit: server secrets and Supabase artifacts never leak into clie
     "BLOB_READ_WRITE_TOKEN",
     "FLW_SECRET_KEY",
     "FLW_WEBHOOK_HASH",
+    "RESEND_API_KEY",
     "@/lib/db",
     "@/lib/password",
+    "@/lib/password-reset",
+    "@/lib/audit",
     "@/lib/flutterwave",
+    "@/lib/payment-settlement",
   ];
   const forbiddenPublicPrefix =
     /NEXT_PUBLIC_(DATABASE_URL|AUTH_SECRET|BLOB_|FLW_|SUPABASE_)/;
@@ -192,4 +206,374 @@ test("Security audit: server secrets and Supabase artifacts never leak into clie
       }
     }
   }
+});
+
+test("Live session overlap check blocks overlapping slots and permits back-to-back sessions", () => {
+  const existing = [
+    {
+      id: "sess-1",
+      title: "Organic Chemistry Drill",
+      scheduled_at: "2027-01-10T10:00:00.000Z",
+      duration_minutes: 60,
+    },
+  ];
+
+  // Overlapping inside existing [10:00, 11:00)
+  const overlap1 = findOverlappingLiveSession(
+    existing,
+    Date.parse("2027-01-10T10:30:00.000Z"),
+    60
+  );
+  assert.equal(overlap1?.id, "sess-1");
+
+  // Overlapping from earlier [09:30, 10:15)
+  const overlap2 = findOverlappingLiveSession(
+    existing,
+    Date.parse("2027-01-10T09:30:00.000Z"),
+    45
+  );
+  assert.equal(overlap2?.id, "sess-1");
+
+  // Exact back-to-back [11:00, 12:00) is allowed
+  const backToBackAfter = findOverlappingLiveSession(
+    existing,
+    Date.parse("2027-01-10T11:00:00.000Z"),
+    60
+  );
+  assert.equal(backToBackAfter, null);
+
+  // Exact back-to-back ending at 10:00 [09:00, 10:00) is allowed
+  const backToBackBefore = findOverlappingLiveSession(
+    existing,
+    Date.parse("2027-01-10T09:00:00.000Z"),
+    60
+  );
+  assert.equal(backToBackBefore, null);
+});
+
+test("Admin-configured discount rates apply to 2-4 subjects while 1 subject has no discount", () => {
+  const customConfig = getHolidayDiscountConfig({
+    discount_2_percent: 20,
+    discount_3_percent: 30,
+    discount_4_percent: 40,
+  });
+
+  const single = calculateUgxBundlePrice(35_000, 1, customConfig);
+  assert.equal(single.discountPercent, 0);
+  assert.equal(single.discountAmountUgx, 0);
+  assert.equal(single.totalUgx, 35_000);
+
+  const two = calculateUgxBundlePrice(35_000, 2, customConfig);
+  assert.equal(two.discountPercent, 20);
+  assert.equal(two.totalUgx, 56_000);
+
+  const three = calculateUgxBundlePrice(35_000, 3, customConfig);
+  assert.equal(three.discountPercent, 30);
+  assert.equal(three.totalUgx, 73_500);
+
+  const four = calculateUgxBundlePrice(35_000, 4, customConfig);
+  assert.equal(four.discountPercent, 40);
+  assert.equal(four.totalUgx, 84_000);
+});
+
+test("Input validation guards reject invalid dates, discount percentages, and unsafe URLs", () => {
+  assert.equal(isValidIsoDate("2026-12-17"), true);
+  assert.equal(isValidIsoDate("2026-02-31"), false);
+  assert.equal(isValidIsoDate("2026-13-01"), false);
+
+  assert.equal(isValidDiscountPercent(0), true);
+  assert.equal(isValidDiscountPercent(25), true);
+  assert.equal(isValidDiscountPercent(95), true);
+  assert.equal(isValidDiscountPercent(96), false);
+  assert.equal(isValidDiscountPercent(-1), false);
+  assert.equal(isValidDiscountPercent(12.5), false);
+
+  assert.equal(
+    parseSafeHttpsUrl("https://meet.google.com/abc-defg-hij"),
+    "https://meet.google.com/abc-defg-hij"
+  );
+  assert.equal(parseSafeHttpsUrl("javascript:alert(1)"), null);
+  assert.equal(parseSafeHttpsUrl("http://insecure.example.com"), null);
+  assert.equal(parseSafeHttpsUrl("https://user:pass@example.com"), null);
+});
+
+test("Session tokens track session version claims for password/role invalidation", async () => {
+  const secret = "test-secret-with-at-least-32-characters-long";
+  const token = await createSessionToken("user-123", 300, secret, 3, "teacher");
+  const verified = await verifySessionToken(token, secret);
+  assert.equal(verified?.userId, "user-123");
+  assert.equal(verified?.v, 3);
+  assert.equal(verified?.r, "teacher");
+});
+
+test("Relative redirect and media magic-byte checks block open redirects and MIME spoofing", () => {
+  assert.equal(isSafeRelativeRedirectPath("/dashboard"), true);
+  assert.equal(isSafeRelativeRedirectPath("/checkout?subjects=123"), true);
+  assert.equal(isSafeRelativeRedirectPath("//evil.example"), false);
+  assert.equal(isSafeRelativeRedirectPath("/\\evil.example"), false);
+  assert.equal(isSafeRelativeRedirectPath("https://evil.example"), false);
+
+  const pdfBytes = new TextEncoder().encode("%PDF-1.7\n");
+  const htmlSpoof = new TextEncoder().encode("<html><script>alert(1)</script>");
+  assert.equal(hasValidMediaMagicBytes(pdfBytes, "pdf", "application/pdf"), true);
+  assert.equal(hasValidMediaMagicBytes(htmlSpoof, "pdf", "application/pdf"), false);
+
+  const mp4Bytes = new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+  const webmBytes = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]);
+  assert.equal(hasValidMediaMagicBytes(mp4Bytes, "video", "video/mp4"), true);
+  assert.equal(hasValidMediaMagicBytes(webmBytes, "video", "video/webm"), true);
+  assert.equal(hasValidMediaMagicBytes(htmlSpoof, "video", "video/mp4"), false);
+});
+
+test("Flutterwave verification evaluator enforces currency, tx_ref, and minimum UGX amount", () => {
+  const expected = { tx_ref: "KSH-123-abc", amount_ugx: 63_000 };
+
+  assert.equal(
+    evaluateFlutterwaveVerification(
+      {
+        status: "success",
+        message: "ok",
+        data: {
+          id: 99,
+          tx_ref: "KSH-123-abc",
+          amount: 63_000,
+          currency: "UGX",
+          status: "successful",
+        },
+      },
+      expected
+    ),
+    "successful"
+  );
+
+  // Underpayment or wrong currency must NOT unlock subscriptions
+  assert.equal(
+    evaluateFlutterwaveVerification(
+      {
+        status: "success",
+        message: "ok",
+        data: {
+          id: 99,
+          tx_ref: "KSH-123-abc",
+          amount: 50_000,
+          currency: "UGX",
+          status: "successful",
+        },
+      },
+      expected
+    ),
+    "pending"
+  );
+
+  assert.equal(
+    evaluateFlutterwaveVerification(
+      {
+        status: "success",
+        message: "ok",
+        data: {
+          id: 99,
+          tx_ref: "KSH-123-abc",
+          amount: 63_000,
+          currency: "USD",
+          status: "successful",
+        },
+      },
+      expected
+    ),
+    "pending"
+  );
+
+  assert.equal(
+    evaluateFlutterwaveVerification(
+      {
+        status: "success",
+        message: "ok",
+        data: {
+          id: 99,
+          tx_ref: "KSH-123-abc",
+          amount: 63_000,
+          currency: "UGX",
+          status: "failed",
+        },
+      },
+      expected
+    ),
+    "failed"
+  );
+
+  assert.equal(
+    evaluateFlutterwaveVerification(
+      {
+        status: "success",
+        message: "ok",
+        data: {
+          id: 99,
+          tx_ref: "KSH-123-abc",
+          amount: 63_000,
+          currency: "UGX",
+          status: "pending",
+        },
+      },
+      expected
+    ),
+    "pending"
+  );
+});
+
+test("parseClassLevel focuses on A-Level levels and rejects missing, invalid, or non-A-Level strings", async () => {
+  const { parseClassLevel } = await import("../lib/validation.ts");
+
+  assert.equal(parseClassLevel("A-Level"), "A-Level");
+  assert.equal(parseClassLevel("S.5"), "S.5");
+  assert.equal(parseClassLevel("S.6"), "S.6");
+
+  assert.equal(parseClassLevel("  S.5 "), null);
+  assert.equal(parseClassLevel(undefined), null);
+  assert.equal(parseClassLevel(null), null);
+  assert.equal(parseClassLevel(""), null);
+  assert.equal(parseClassLevel("O-Level"), null);
+  assert.equal(parseClassLevel("S.1"), null);
+  assert.equal(parseClassLevel("S.2"), null);
+  assert.equal(parseClassLevel("S.4"), null);
+  assert.equal(parseClassLevel("P.7"), null);
+});
+
+test("gradeLessonQuiz scores student MCQ submissions accurately and guards invalid inputs", async () => {
+  const { gradeLessonQuiz } = await import("../lib/quiz.ts");
+
+  const answerKey = [
+    {
+      id: "q1",
+      correct_option_index: 0,
+      explanation: "Chain rule multiplies by inner derivative 6x.",
+    },
+    {
+      id: "q2",
+      correct_option_index: 2,
+      explanation: "Second-order units include s⁻¹ as overall rate drops.",
+    },
+    {
+      id: "q3",
+      correct_option_index: 3,
+      explanation: "SHM acceleration is proportional to displacement toward equilibrium.",
+    },
+  ];
+
+  const graded = gradeLessonQuiz(answerKey, {
+    q1: 0,
+    q2: 1,
+    q3: 3,
+  });
+
+  assert.equal(graded.score, 2);
+  assert.equal(graded.totalQuestions, 3);
+  assert.equal(graded.percentage, 67);
+  assert.equal(graded.results[0]?.isCorrect, true);
+  assert.equal(graded.results[1]?.isCorrect, false);
+  assert.equal(graded.results[1]?.correctIndex, 2);
+  assert.equal(graded.results[2]?.selectedIndex, 3);
+
+  const unansweredOrOutOfRange = gradeLessonQuiz(answerKey, {
+    q1: 9,
+    q2: "2",
+  });
+  assert.equal(unansweredOrOutOfRange.score, 0);
+  assert.equal(unansweredOrOutOfRange.results[0]?.selectedIndex, null);
+  assert.equal(unansweredOrOutOfRange.results[1]?.selectedIndex, null);
+
+  assert.throws(() => gradeLessonQuiz([], {}), /no questions/i);
+});
+
+test("Password reset tokens generate high-entropy SHA-256 digests and validate token syntax", async () => {
+  const {
+    buildPasswordResetPath,
+    generatePasswordResetToken,
+    hashPasswordResetToken,
+    isValidPasswordResetToken,
+  } = await import("../lib/password-reset.ts");
+
+  const first = generatePasswordResetToken();
+  const second = generatePasswordResetToken();
+
+  assert.notEqual(first.rawToken, second.rawToken);
+  assert.notEqual(first.tokenHash, second.tokenHash);
+  assert.notEqual(first.rawToken, first.tokenHash);
+  assert.equal(first.tokenHash.length, 64);
+  assert.equal(hashPasswordResetToken(first.rawToken), first.tokenHash);
+
+  assert.equal(isValidPasswordResetToken(first.rawToken), true);
+  assert.equal(isValidPasswordResetToken("too-short"), false);
+  assert.equal(isValidPasswordResetToken("invalid spaces token value 1234567890"), false);
+  assert.equal(
+    buildPasswordResetPath(first.rawToken),
+    `/reset-password?token=${encodeURIComponent(first.rawToken)}`
+  );
+});
+
+test("Upload progress helpers calculate percentages, throughput, ETA, and compact labels", async () => {
+  const {
+    computeUploadProgress,
+    formatBytesCompact,
+    formatEtaSeconds,
+    formatUploadSpeed,
+  } = await import("../lib/upload-client.ts");
+
+  const mid = computeUploadProgress(25 * 1024 * 1024, 100 * 1024 * 1024, 5_000);
+  assert.equal(mid.percent, 25);
+  assert.equal(mid.bytesPerSecond, 5 * 1024 * 1024);
+  assert.equal(mid.etaSeconds, 15);
+
+  const zeroTotal = computeUploadProgress(500, 0, 1_000);
+  assert.equal(zeroTotal.percent, 0);
+  assert.equal(zeroTotal.etaSeconds, null);
+
+  assert.equal(formatBytesCompact(512), "512 B");
+  assert.equal(formatBytesCompact(64 * 1024), "64 KB");
+  assert.equal(formatBytesCompact(12.5 * 1024 * 1024), "12.5 MB");
+  assert.equal(formatUploadSpeed(0), "Calculating...");
+  assert.equal(formatUploadSpeed(2 * 1024 * 1024), "2.0 MB/s");
+  assert.equal(formatEtaSeconds(45), "~45s left");
+  assert.equal(formatEtaSeconds(125), "~2m 5s left");
+  assert.equal(formatEtaSeconds(null), "");
+});
+
+test("Transactions CSV builder formats UTF-8 BOM sheets safely and blocks formula injection", async () => {
+  const { buildTransactionsCsv, escapeCsvCell } = await import("../lib/csv.ts");
+
+  assert.equal(escapeCsvCell("=cmd|' /C calc'!A0"), "'=cmd|' /C calc'!A0");
+  assert.equal(escapeCsvCell("+256772123456"), "'+256772123456");
+  assert.equal(escapeCsvCell("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+  assert.equal(escapeCsvCell('Term "1", 2027'), '"Term ""1"", 2027"');
+
+  const csv = buildTransactionsCsv([
+    {
+      created_at: "2026-12-26T10:00:00Z",
+      tx_ref: "KSH-001",
+      flw_tx_id: "987654",
+      student_name: "=EvilName",
+      student_email: "student@example.com",
+      phone_number: "0772123456",
+      network: "MTN",
+      holiday_period_name: 'End-of-Year "Long" Holiday',
+      subjects_label: "Mathematics | Physics",
+      amount_ugx: 63000,
+      status: "successful",
+    },
+  ]);
+
+  assert.ok(csv.startsWith("\uFEFFDate (UTC),Reference,"));
+  assert.ok(csv.includes("KSH-001,987654,'=EvilName,student@example.com,0772123456,MTN"));
+  assert.ok(csv.includes('"End-of-Year ""Long"" Holiday",Mathematics | Physics,63000,successful'));
+});
+
+test("formatMediaSizeLabel displays clean metered-data labels and ignores invalid values", async () => {
+  const { formatMediaSizeLabel } = await import("../lib/upload-client.ts");
+
+  assert.equal(formatMediaSizeLabel(38 * 1024 * 1024), "38 MB");
+  assert.equal(formatMediaSizeLabel(Math.round(1.2 * 1024 * 1024)), "1.2 MB");
+  assert.equal(formatMediaSizeLabel(450 * 1024), "450 KB");
+  assert.equal(formatMediaSizeLabel(1024 * 1024 * 1024), "1 GB");
+  assert.equal(formatMediaSizeLabel(0), null);
+  assert.equal(formatMediaSizeLabel(null), null);
+  assert.equal(formatMediaSizeLabel(undefined), null);
 });

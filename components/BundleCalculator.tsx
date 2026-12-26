@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 import Link from "next/link";
 import {
+  ArrowRight,
   Check,
   Lock,
   Phone,
@@ -10,11 +11,13 @@ import {
   Sparkles,
   Smartphone,
 } from "lucide-react";
+import { useClientSession } from "@/lib/client-session";
 import type { HolidayPeriod, Subject } from "@/types/database";
 import {
   calculateUgxBundlePrice,
   detectUgandaNetwork,
   formatUgx,
+  getHolidayDiscountConfig,
   normalizeUgandaPhone,
 } from "@/lib/pricing";
 import { SUBJECT_PRESENTATION } from "@/lib/subjects";
@@ -24,30 +27,57 @@ interface BundleCalculatorProps {
   subjects: Subject[];
 }
 
-const DISCOUNT_TIERS = [
-  { count: 1, label: "1 Subject", discount: "0% off" },
-  { count: 2, label: "2 Subjects", discount: "10% off" },
-  { count: 3, label: "3 Subjects", discount: "15% off" },
-  { count: 4, label: "All 4 (Full Bundle)", discount: "25% off" },
-];
-
 export function BundleCalculator({
   holidayPeriod,
   subjects,
 }: BundleCalculatorProps) {
+  const session = useClientSession();
   const [selectedIds, setSelectedIds] = useState<string[]>(() =>
     subjects.slice(0, 2).map((s) => s.id)
   );
-  const [phoneInput, setPhoneInput] = useState("");
+  const [rawPhoneInput, setRawPhoneInput] = useState("");
+  const [phoneEdited, setPhoneEdited] = useState(false);
   const [previewConfirmed, setPreviewConfirmed] = useState(false);
+
+  const phoneInput = phoneEdited
+    ? rawPhoneInput
+    : rawPhoneInput || session.user?.phoneNumber || "";
+
+  const discountConfig = useMemo(
+    () => getHolidayDiscountConfig(holidayPeriod),
+    [holidayPeriod]
+  );
+
+  const discountTiers = useMemo(
+    () => [
+      { count: 1, label: "1 Subject", discount: "No discount" },
+      {
+        count: 2,
+        label: "2 Subjects",
+        discount: `${discountConfig.twoSubjectsPercent}% off`,
+      },
+      {
+        count: 3,
+        label: "3 Subjects",
+        discount: `${discountConfig.threeSubjectsPercent}% off`,
+      },
+      {
+        count: 4,
+        label: "All 4 Subjects",
+        discount: `${discountConfig.fourSubjectsPercent}% off`,
+      },
+    ],
+    [discountConfig]
+  );
 
   const quote = useMemo(
     () =>
       calculateUgxBundlePrice(
         holidayPeriod.base_price_ugx,
-        selectedIds.length
+        selectedIds.length,
+        discountConfig
       ),
-    [holidayPeriod.base_price_ugx, selectedIds.length]
+    [holidayPeriod.base_price_ugx, selectedIds.length, discountConfig]
   );
 
   const detectedNetwork = useMemo(
@@ -76,8 +106,20 @@ export function BundleCalculator({
 
   const selectedSubjects = subjects.filter((s) => selectedIds.includes(s.id));
 
+  const queryParams = new URLSearchParams();
+  if (selectedIds.length > 0) {
+    queryParams.set("subjects", selectedIds.join(","));
+  }
+  const phoneForRedirect = normalizedPhone ?? phoneInput.trim();
+  if (phoneForRedirect) {
+    queryParams.set("phone", phoneForRedirect);
+  }
+  const querySuffix = queryParams.toString();
+  const checkoutHref = querySuffix ? `/checkout?${querySuffix}` : "/checkout";
+  const signupHref = querySuffix ? `/signup?${querySuffix}` : "/signup";
+
   return (
-    <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
+    <div className="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:gap-10">
       {/* Left: Subject selection & discount tiers */}
       <div className="lg:col-span-7 space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -95,11 +137,13 @@ export function BundleCalculator({
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#0D9488]/10 px-3 py-1.5 text-xs font-semibold text-[#0F766E] transition hover:bg-[#0D9488]/20 cursor-pointer"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            Full Science Bundle (25% Off)
+            {discountConfig.fourSubjectsPercent > 0
+              ? `Full Science Bundle (${discountConfig.fourSubjectsPercent}% Off)`
+              : "Full Science Bundle"}
           </button>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
           {subjects.map((subject) => {
             const isSelected = selectedIds.includes(subject.id);
             const meta = SUBJECT_PRESENTATION[subject.slug];
@@ -109,7 +153,7 @@ export function BundleCalculator({
                 type="button"
                 onClick={() => toggleSubject(subject.id)}
                 aria-pressed={isSelected}
-                className={`group flex flex-col justify-between rounded-xl border p-4 text-left transition cursor-pointer ${
+                className={`group flex flex-col justify-between rounded-xl border p-4.5 text-left transition cursor-pointer ${
                   isSelected
                     ? "border-[#0D9488] bg-[#0D9488]/5 ring-2 ring-[#0D9488]/20"
                     : "border-slate-200 bg-white hover:border-slate-300"
@@ -148,17 +192,17 @@ export function BundleCalculator({
         </div>
 
         {/* Tier indicator pills */}
-        <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4">
-          <p className="mb-2.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
+        <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4 sm:p-5">
+          <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-500">
             Automatic Bundle Discount Tiers
           </p>
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-            {DISCOUNT_TIERS.map((tier) => {
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            {discountTiers.map((tier) => {
               const active = quote.subjectCount === tier.count;
               return (
                 <div
                   key={tier.count}
-                  className={`rounded-lg border px-3 py-2 text-center transition ${
+                  className={`rounded-lg border px-3 py-2.5 text-center transition ${
                     active
                       ? "border-[#0D9488] bg-[#0F172A] text-white"
                       : "border-slate-200 bg-white text-slate-600"
@@ -166,7 +210,7 @@ export function BundleCalculator({
                 >
                   <div className="text-xs font-semibold">{tier.label}</div>
                   <div
-                    className={`font-mono text-xs font-bold ${
+                    className={`mt-0.5 font-mono text-xs font-bold ${
                       active ? "text-[#0D9488]" : "text-slate-500"
                     }`}
                   >
@@ -181,7 +225,7 @@ export function BundleCalculator({
 
       {/* Right: Live UGX Summary & Mobile Money Detection */}
       <div className="lg:col-span-5">
-        <div className="rounded-2xl border border-slate-200 bg-[#0F172A] p-6 text-white shadow-lg">
+        <div className="rounded-2xl border border-slate-200 bg-[#0F172A] p-6 sm:p-7 text-white shadow-lg">
           <div className="flex items-center justify-between border-b border-slate-800 pb-4">
             <div>
               <span className="text-xs font-semibold uppercase tracking-wider text-[#0D9488]">
@@ -241,12 +285,15 @@ export function BundleCalculator({
               <Phone className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <input
                 id="ug-momo-phone"
+                name="tel"
                 type="tel"
                 inputMode="tel"
+                autoComplete="tel"
                 value={phoneInput}
                 onChange={(e) => {
                   setPreviewConfirmed(false);
-                  setPhoneInput(e.target.value);
+                  setPhoneEdited(true);
+                  setRawPhoneInput(e.target.value);
                 }}
                 placeholder="e.g. 0772 123 456 or 0752 123 456"
                 className="w-full rounded-xl border border-slate-700 bg-slate-900/80 py-2.5 pl-9 pr-28 font-mono text-sm text-white placeholder:text-slate-500 focus:border-[#0D9488] focus:outline-none focus:ring-2 focus:ring-[#0D9488]/30"
@@ -298,18 +345,39 @@ export function BundleCalculator({
                   : "Enter a valid 10-digit Ugandan number (07X...) to preview USSD routing."}
               </p>
               <div className="mt-3 flex flex-wrap gap-2">
-                <Link
-                  href="/signup"
-                  className="rounded-lg bg-[#0D9488] px-3 py-1.5 font-semibold text-white transition hover:bg-[#0F766E]"
-                >
-                  Create Account to Pay
-                </Link>
-                <Link
-                  href="/login"
-                  className="rounded-lg border border-slate-600 px-3 py-1.5 font-semibold text-slate-200 transition hover:border-slate-400 hover:text-white"
-                >
-                  Sign In
-                </Link>
+                {session.authenticated && session.user ? (
+                  <>
+                    <Link
+                      href={checkoutHref}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0D9488] px-3 py-1.5 font-semibold text-white transition hover:bg-[#0F766E]"
+                    >
+                      Continue to Checkout
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </Link>
+                    <Link
+                      href={session.user.portalHref}
+                      className="rounded-lg border border-slate-600 px-3 py-1.5 font-semibold text-slate-200 transition hover:border-slate-400 hover:text-white"
+                    >
+                      {session.user.portalLabel}
+                    </Link>
+                  </>
+                ) : (
+                  <>
+                    <Link
+                      href={signupHref}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0D9488] px-3 py-1.5 font-semibold text-white transition hover:bg-[#0F766E]"
+                    >
+                      Create Account to Pay
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </Link>
+                    <Link
+                      href={`/login?next=${encodeURIComponent(checkoutHref)}`}
+                      className="rounded-lg border border-slate-600 px-3 py-1.5 font-semibold text-slate-200 transition hover:border-slate-400 hover:text-white"
+                    >
+                      Sign In
+                    </Link>
+                  </>
+                )}
               </div>
             </div>
           )}

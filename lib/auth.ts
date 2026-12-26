@@ -1,5 +1,5 @@
 import { cookies } from "next/headers";
-import { redirect } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { NextResponse } from "next/server";
 import { ensureSchemaReady, getSql, hasNeonConfig } from "@/lib/db";
 import {
@@ -8,18 +8,26 @@ import {
   SESSION_TTL_SECONDS,
   verifySessionToken,
 } from "@/lib/session-token";
+import { isValidUuid, verifySameOriginRequest } from "@/lib/validation";
 import type { Profile, UserRole } from "@/types/database";
 
-export function getRoleHomePath(role: UserRole): string {
+export function getRolePortalInfo(role: UserRole): {
+  href: string;
+  label: string;
+} {
   switch (role) {
     case "admin":
-      return "/admin";
+      return { href: "/admin", label: "Admin Console" };
     case "teacher":
-      return "/teacher";
+      return { href: "/teacher", label: "Teacher Studio" };
     case "student":
     default:
-      return "/dashboard";
+      return { href: "/dashboard", label: "Student Dashboard" };
   }
+}
+
+export function getRoleHomePath(role: UserRole): string {
+  return getRolePortalInfo(role).href;
 }
 
 export interface AuthenticatedContext {
@@ -59,7 +67,7 @@ export async function getSessionUser(): Promise<AuthenticatedContext | null> {
   }
 
   const session = await verifySessionToken(token);
-  if (!session) {
+  if (!session || !isValidUuid(session.userId)) {
     return null;
   }
 
@@ -68,20 +76,29 @@ export async function getSessionUser(): Promise<AuthenticatedContext | null> {
 
   const rows = await sql`
     SELECT
-      id::text,
-      email,
-      full_name,
-      role,
-      phone_number,
-      created_at::text,
-      updated_at::text
-    FROM public.profiles
-    WHERE id = ${session.userId}
+      p.id::text,
+      p.email,
+      p.username,
+      p.full_name,
+      p.role,
+      p.phone_number,
+      p.created_at::text,
+      p.updated_at::text,
+      u.session_version
+    FROM public.profiles p
+    JOIN public.users u ON u.id = p.id
+    WHERE p.id = ${session.userId}::uuid
     LIMIT 1
   `;
 
-  const row = rows[0] as Profile | undefined;
+  const row = rows[0] as (Profile & { session_version?: number }) | undefined;
   if (!row) {
+    return null;
+  }
+
+  const dbSessionVersion = row.session_version ?? 1;
+  const tokenVersion = session.v ?? 1;
+  if (tokenVersion !== dbSessionVersion) {
     return null;
   }
 
@@ -90,17 +107,23 @@ export async function getSessionUser(): Promise<AuthenticatedContext | null> {
       ? row.role
       : "student";
 
+  const { session_version: _sv, ...cleanProfile } = row;
+  void _sv;
+
   return {
-    userId: row.id,
-    email: row.email ?? "",
+    userId: cleanProfile.id,
+    email: cleanProfile.email ?? "",
     role,
-    profile: { ...row, role },
+    profile: { ...cleanProfile, role },
   };
 }
 
 /**
- * Server Component guard: redirects unauthenticated users to /login
- * and unauthorized roles to their home portal.
+ * Server Component guard:
+ * - For staff-only portals (`/admin`, `/teacher`), returns 404 Not Found when
+ *   unauthenticated or lacking permission so hidden staff routes are never advertised.
+ * - For student-accessible portals (`/dashboard`, `/checkout`), redirects
+ *   unauthenticated visitors to `/login`.
  */
 export async function requireRole(
   allowedRoles: UserRole[],
@@ -110,8 +133,12 @@ export async function requireRole(
   // boundaries as request-time dynamic (never statically baking a redirect).
   const cookieStore = await cookies();
   const token = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+  const isStaffOnlyRoute = !allowedRoles.includes("student");
 
   if (!isAuthReady()) {
+    if (isStaffOnlyRoute) {
+      notFound();
+    }
     redirect(
       `/login?notice=neon-not-configured&next=${encodeURIComponent(currentPath)}`
     );
@@ -119,10 +146,16 @@ export async function requireRole(
 
   const ctx = token ? await getSessionUser() : null;
   if (!ctx) {
+    if (isStaffOnlyRoute) {
+      notFound();
+    }
     redirect(`/login?next=${encodeURIComponent(currentPath)}`);
   }
 
   if (!allowedRoles.includes(ctx.role)) {
+    if (isStaffOnlyRoute) {
+      notFound();
+    }
     redirect(getRoleHomePath(ctx.role));
   }
 
@@ -131,10 +164,21 @@ export async function requireRole(
 
 /**
  * Route Handler guard returning either the authenticated context or a JSON error.
+ * Also enforces same-origin verification when a NextRequest is supplied on mutating calls.
  */
 export async function requireApiRole(
-  allowedRoles: UserRole[]
+  allowedRoles: UserRole[],
+  request?: import("next/server").NextRequest
 ): Promise<{ ctx: AuthenticatedContext } | { error: NextResponse }> {
+  if (request && !verifySameOriginRequest(request)) {
+    return {
+      error: NextResponse.json(
+        { error: "Cross-origin request rejected." },
+        { status: 403 }
+      ),
+    };
+  }
+
   if (!isAuthReady()) {
     return {
       error: NextResponse.json(

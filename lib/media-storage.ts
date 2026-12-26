@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { del } from "@vercel/blob";
+import { del, head } from "@vercel/blob";
 import { signPayload, verifySignedPayload } from "@/lib/session-token";
 
 export type MediaBucket = "lesson-videos" | "study-notes-pdfs";
@@ -51,7 +51,12 @@ export function isValidStoredMediaRef(value: string): boolean {
   if (value.startsWith("https://")) {
     try {
       const parsed = new URL(value);
-      return parsed.protocol === "https:";
+      return (
+        parsed.protocol === "https:" &&
+        !parsed.username &&
+        !parsed.password &&
+        value.length <= 512
+      );
     } catch {
       return false;
     }
@@ -64,8 +69,13 @@ export function isValidStoredMediaRef(value: string): boolean {
   if (value.startsWith("blob:")) {
     const pathname = value.slice("blob:".length);
     return (
-      pathname.startsWith("lesson-videos/") ||
-      pathname.startsWith("study-notes-pdfs/")
+      pathname.length <= 512 &&
+      !pathname.includes("..") &&
+      !pathname.includes("\\") &&
+      !pathname.includes("\0") &&
+      !/\s/.test(pathname) &&
+      (pathname.startsWith("lesson-videos/") ||
+        pathname.startsWith("study-notes-pdfs/"))
     );
   }
 
@@ -147,4 +157,35 @@ export function guessContentType(
     default:
       return "video/mp4";
   }
+}
+
+export async function resolveStoredMediaSizeBytes(
+  storedPath: string | null | undefined
+): Promise<number | null> {
+  if (!storedPath) return null;
+
+  if (storedPath.startsWith("local:")) {
+    const absPath = resolveLocalMediaPath(storedPath);
+    if (!absPath) return null;
+    try {
+      const stat = await fs.promises.stat(absPath);
+      return stat.isFile() && Number.isFinite(stat.size) && stat.size > 0
+        ? stat.size
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  if (storedPath.startsWith("blob:") && hasBlobStorageConfig()) {
+    const blobPath = storedPath.slice("blob:".length);
+    try {
+      const meta = await head(blobPath);
+      return Number.isFinite(meta.size) && meta.size > 0 ? meta.size : null;
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
 }

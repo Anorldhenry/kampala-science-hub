@@ -1,8 +1,12 @@
+import type { UserRole } from "@/types/database";
+
 export const SESSION_COOKIE_NAME = "ksh_session";
 export const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
 export interface SessionPayload {
   userId: string;
+  v?: number;
+  r?: UserRole;
   exp: number;
 }
 
@@ -126,10 +130,14 @@ export async function verifySignedPayload<T>(
 export async function createSessionToken(
   userId: string,
   ttlSeconds = SESSION_TTL_SECONDS,
-  secretOverride?: string
+  secretOverride?: string,
+  sessionVersion = 1,
+  role?: UserRole
 ): Promise<string> {
   const payload: SessionPayload = {
     userId,
+    v: sessionVersion,
+    ...(role ? { r: role } : {}),
     exp: Math.floor(Date.now() / 1000) + ttlSeconds,
   };
   return signPayload(payload, secretOverride);
@@ -143,7 +151,17 @@ export async function verifySessionToken(
     token,
     secretOverride
   );
-  if (!payload || typeof payload.userId !== "string" || typeof payload.exp !== "number") {
+  if (
+    !payload ||
+    typeof payload.userId !== "string" ||
+    typeof payload.exp !== "number" ||
+    (payload.v !== undefined &&
+      (typeof payload.v !== "number" || !Number.isInteger(payload.v) || payload.v < 1)) ||
+    (payload.r !== undefined &&
+      payload.r !== "student" &&
+      payload.r !== "teacher" &&
+      payload.r !== "admin")
+  ) {
     return null;
   }
   if (payload.exp <= Math.floor(Date.now() / 1000)) {

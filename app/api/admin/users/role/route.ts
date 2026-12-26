@@ -1,14 +1,14 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { getAuditActorName, recordAdminAuditLog } from "@/lib/audit";
 import { requireApiRole } from "@/lib/auth";
 import { ensureSchemaReady, getSql } from "@/lib/db";
+import { isValidUuid } from "@/lib/validation";
 import type { UserRole } from "@/types/database";
 
 const VALID_ROLES: UserRole[] = ["student", "teacher", "admin"];
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export async function PATCH(request: NextRequest) {
-  const auth = await requireApiRole(["admin"]);
+  const auth = await requireApiRole(["admin"], request);
   if ("error" in auth) return auth.error;
 
   let body: { profileId?: unknown; role?: unknown };
@@ -19,8 +19,7 @@ export async function PATCH(request: NextRequest) {
   }
 
   if (
-    typeof body.profileId !== "string" ||
-    !UUID_REGEX.test(body.profileId) ||
+    !isValidUuid(body.profileId) ||
     typeof body.role !== "string" ||
     !VALID_ROLES.includes(body.role as UserRole)
   ) {
@@ -43,26 +42,59 @@ export async function PATCH(request: NextRequest) {
   await ensureSchemaReady();
   const sql = getSql();
 
-  const rows = await sql`
-    UPDATE public.profiles
-    SET role = ${body.role}
-    WHERE id = ${body.profileId}
-    RETURNING
-      id::text,
-      email,
-      full_name,
-      role,
-      phone_number,
-      updated_at::text
-  `;
+  const existingRows = (await sql`
+    SELECT email, full_name, role
+    FROM public.profiles
+    WHERE id = ${body.profileId}::uuid
+    LIMIT 1
+  `) as { email: string; full_name: string; role: string }[];
 
-  const updated = rows[0];
+  const previous = existingRows[0];
+  if (!previous) {
+    return NextResponse.json({ error: "Profile not found." }, { status: 404 });
+  }
+
+  const txResults = await sql.transaction((txn) => [
+    txn`
+      UPDATE public.profiles
+      SET role = ${body.role}
+      WHERE id = ${body.profileId}::uuid
+      RETURNING
+        id::text,
+        email,
+        full_name,
+        role,
+        phone_number,
+        updated_at::text
+    `,
+    txn`
+      UPDATE public.users
+      SET session_version = session_version + 1
+      WHERE id = ${body.profileId}::uuid
+    `,
+  ]);
+
+  const updated = txResults[0]?.[0];
   if (!updated) {
     return NextResponse.json(
       { error: "Profile not found." },
       { status: 404 }
     );
   }
+
+  await recordAdminAuditLog(sql, {
+    actorId: auth.ctx.userId,
+    actorName: getAuditActorName(auth.ctx),
+    action: "user.role_updated",
+    targetType: "user",
+    targetId: body.profileId,
+    summary: `Changed role of ${previous.full_name || previous.email} from ${previous.role} to ${body.role}`,
+    metadata: {
+      email: previous.email,
+      previousRole: previous.role,
+      newRole: body.role,
+    },
+  });
 
   return NextResponse.json({ profile: updated });
 }

@@ -15,9 +15,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Kampala Science Hub | Ugandan Holiday Science Revision",
+  title: "Kampala Science Hub | Ugandan A-Level Holiday Science Revision",
   description:
-    "Subscription-based holiday revision for Ugandan O-Level & A-Level students in Mathematics, Biology, Chemistry, and Physics with MTN MoMo & Airtel Money.",
+    "Subscription-based holiday revision for Ugandan A-Level (S.5–S.6) UNEB students in Mathematics, Biology, Chemistry, and Physics with MTN MoMo & Airtel Money.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

@@ -14,6 +14,7 @@ import {
   type MediaBucket,
 } from "@/lib/media-storage";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { hasValidMediaMagicBytes, isValidUuid } from "@/lib/validation";
 
 const ALLOWED_VIDEO_TYPES = new Set([
   "video/mp4",
@@ -25,7 +26,7 @@ const MAX_VIDEO_BYTES = 500 * 1024 * 1024;
 const MAX_PDF_BYTES = 50 * 1024 * 1024;
 
 export async function POST(request: NextRequest) {
-  const auth = await requireApiRole(["teacher", "admin"]);
+  const auth = await requireApiRole(["teacher", "admin"], request);
   if ("error" in auth) return auth.error;
 
   const rateLimit = checkRateLimit(`upload:${auth.ctx.userId}`, 20, 60_000);
@@ -56,11 +57,10 @@ export async function POST(request: NextRequest) {
   if (
     !(file instanceof File) ||
     (kind !== "video" && kind !== "pdf") ||
-    typeof subjectId !== "string" ||
-    !subjectId
+    !isValidUuid(subjectId)
   ) {
     return NextResponse.json(
-      { error: "file, kind ('video' | 'pdf'), and subjectId are required." },
+      { error: "file, kind ('video' | 'pdf'), and valid subjectId are required." },
       { status: 400 }
     );
   }
@@ -92,10 +92,23 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const headerBuf = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+  if (!hasValidMediaMagicBytes(headerBuf, kind, file.type)) {
+    return NextResponse.json(
+      {
+        error:
+          kind === "video"
+            ? "Uploaded file content does not match an MP4, WebM, or MOV video."
+            : "Uploaded file content is not a valid PDF document.",
+      },
+      { status: 400 }
+    );
+  }
+
   await ensureSchemaReady();
   const sql = getSql();
   const subjectRows = await sql`
-    SELECT slug FROM public.subjects WHERE id = ${subjectId} LIMIT 1
+    SELECT slug FROM public.subjects WHERE id = ${subjectId}::uuid LIMIT 1
   `;
   const subjectSlug = subjectRows[0]?.slug as string | undefined;
   if (!subjectSlug) {
@@ -116,7 +129,10 @@ export async function POST(request: NextRequest) {
       addRandomSuffix: false,
       contentType: file.type,
     });
-    return NextResponse.json({ path: `blob:${blob.pathname}` }, { status: 201 });
+    return NextResponse.json(
+      { path: `blob:${blob.pathname}`, sizeBytes: file.size },
+      { status: 201 }
+    );
   }
 
   if (process.env.VERCEL === "1") {
@@ -140,5 +156,8 @@ export async function POST(request: NextRequest) {
   );
   await pipeline(nodeStream, fs.createWriteStream(destPath));
 
-  return NextResponse.json({ path: `local:${relativeKey}` }, { status: 201 });
+  return NextResponse.json(
+    { path: `local:${relativeKey}`, sizeBytes: file.size },
+    { status: 201 }
+  );
 }

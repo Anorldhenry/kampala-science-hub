@@ -175,3 +175,40 @@ export async function verifyFlutterwaveTransaction(
 
   return payload;
 }
+
+/**
+ * Re-verifies a transaction against Flutterwave using its merchant `tx_ref`
+ * when a `flw_tx_id` was not stored during charge initiation.
+ */
+export async function verifyFlutterwaveTransactionByRef(
+  txRef: string
+): Promise<FlutterwaveVerifyResponse> {
+  const secretKey = getFlutterwaveSecretKey();
+  if (!secretKey) {
+    throw new Error("FLW_SECRET_KEY is not configured on the server.");
+  }
+
+  const response = await fetch(
+    `${FLW_BASE_URL}/transactions/verify_by_reference?tx_ref=${encodeURIComponent(
+      txRef
+    )}`,
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${secretKey}`,
+        "Content-Type": "application/json",
+      },
+      cache: "no-store",
+    }
+  );
+
+  const payload = (await response.json()) as FlutterwaveVerifyResponse;
+
+  if (!response.ok) {
+    throw new Error(
+      payload.message || "Unable to verify transaction reference with Flutterwave."
+    );
+  }
+
+  return payload;
+}

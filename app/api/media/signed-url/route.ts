@@ -3,6 +3,7 @@ import { requireApiRole } from "@/lib/auth";
 import { ensureSchemaReady, getSql } from "@/lib/db";
 import { signMediaAccessToken } from "@/lib/media-storage";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { isValidUuid } from "@/lib/validation";
 
 export async function GET(request: NextRequest) {
   const auth = await requireApiRole(["student", "teacher", "admin"]);
@@ -11,9 +12,9 @@ export async function GET(request: NextRequest) {
   const lessonId = request.nextUrl.searchParams.get("lessonId");
   const kind = request.nextUrl.searchParams.get("kind");
 
-  if (!lessonId || (kind !== "video" && kind !== "pdf")) {
+  if (!isValidUuid(lessonId) || (kind !== "video" && kind !== "pdf")) {
     return NextResponse.json(
-      { error: "lessonId and kind ('video' or 'pdf') are required." },
+      { error: "Valid lessonId and kind ('video' or 'pdf') are required." },
       { status: 400 }
     );
   }
@@ -38,19 +39,19 @@ export async function GET(request: NextRequest) {
     ? await sql`
         SELECT id::text, video_url, pdf_url
         FROM public.lessons
-        WHERE id = ${lessonId}
+        WHERE id = ${lessonId}::uuid
         LIMIT 1
       `
     : await sql`
         SELECT l.id::text, l.video_url, l.pdf_url
         FROM public.lessons l
-        WHERE l.id = ${lessonId}
+        WHERE l.id = ${lessonId}::uuid
           AND l.is_published = true
           AND EXISTS (
             SELECT 1
             FROM public.subscriptions s
             JOIN public.holiday_periods hp ON hp.id = s.holiday_period_id
-            WHERE s.student_id = ${auth.ctx.userId}
+            WHERE s.student_id = ${auth.ctx.userId}::uuid
               AND s.subject_id = l.subject_id
               AND s.status = 'active'
               AND hp.is_active = true

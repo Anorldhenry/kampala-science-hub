@@ -7,9 +7,12 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  ExternalLink,
   Loader2,
   Lock,
   Phone,
+  RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Smartphone,
 } from "lucide-react";
@@ -17,22 +20,33 @@ import {
   calculateUgxBundlePrice,
   detectUgandaNetwork,
   formatUgx,
+  getHolidayDiscountConfig,
   normalizeUgandaPhone,
 } from "@/lib/pricing";
 import { SUBJECT_PRESENTATION } from "@/lib/subjects";
 import type { HolidayPeriod, MobileNetwork, Subject } from "@/types/database";
 
+interface PendingTxSeed {
+  txRef: string;
+  amountUgx: number;
+  network: MobileNetwork;
+  phoneNumber: string;
+  subjectIds: string[];
+}
+
 interface MobileMoneyCheckoutProps {
   holidayPeriod: HolidayPeriod;
   subjects: Subject[];
   subscribedSubjectIds: string[];
+  initialSelectedIds?: string[];
   defaultPhone?: string | null;
+  initialPendingTx?: PendingTxSeed | null;
 }
 
 interface InitiateResponse {
   txRef: string;
   amountUgx: number;
-  discountPercent: number;
+  discountPercent?: number;
   network: MobileNetwork;
   phoneNumber: string;
   status: string;
@@ -41,11 +55,19 @@ interface InitiateResponse {
   error?: string;
 }
 
+interface StatusResponse {
+  status?: "pending" | "successful" | "failed";
+  gatewayMessage?: string | null;
+  error?: string;
+}
+
 export function MobileMoneyCheckout({
   holidayPeriod,
   subjects,
   subscribedSubjectIds,
+  initialSelectedIds = [],
   defaultPhone,
+  initialPendingTx = null,
 }: MobileMoneyCheckoutProps) {
   const router = useRouter();
   const lockedSet = useMemo(
@@ -53,26 +75,67 @@ export function MobileMoneyCheckout({
     [subscribedSubjectIds]
   );
 
-  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
-    subjects.filter((s) => !lockedSet.has(s.id)).slice(0, 1).map((s) => s.id)
+  const [selectedIds, setSelectedIds] = useState<string[]>(() => {
+    const validPreselected = initialSelectedIds.filter(
+      (id) => !lockedSet.has(id) && subjects.some((s) => s.id === id)
+    );
+    if (validPreselected.length > 0) {
+      return validPreselected;
+    }
+    if (initialPendingTx) {
+      const pendingUnlocked = initialPendingTx.subjectIds.filter(
+        (id) => !lockedSet.has(id) && subjects.some((s) => s.id === id)
+      );
+      if (pendingUnlocked.length > 0) {
+        return pendingUnlocked;
+      }
+    }
+    return subjects
+      .filter((s) => !lockedSet.has(s.id))
+      .slice(0, 1)
+      .map((s) => s.id);
+  });
+
+  const startingPhone = defaultPhone ?? initialPendingTx?.phoneNumber ?? "";
+  const [phoneInput, setPhoneInput] = useState(startingPhone);
+  const [selectedNetwork, setSelectedNetwork] = useState<MobileNetwork | null>(
+    () =>
+      detectUgandaNetwork(startingPhone) ?? initialPendingTx?.network ?? null
   );
-  const [phoneInput, setPhoneInput] = useState(defaultPhone ?? "");
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [activeTx, setActiveTx] = useState<InitiateResponse | null>(null);
+  const [activeTx, setActiveTx] = useState<InitiateResponse | null>(() =>
+    initialPendingTx
+      ? {
+          txRef: initialPendingTx.txRef,
+          amountUgx: initialPendingTx.amountUgx,
+          network: initialPendingTx.network,
+          phoneNumber: initialPendingTx.phoneNumber,
+          status: "pending",
+          message: `Pending ${initialPendingTx.network} prompt on ${initialPendingTx.phoneNumber} for ${formatUgx(initialPendingTx.amountUgx)}.`,
+        }
+      : null
+  );
   const [liveStatus, setLiveStatus] = useState<
     "pending" | "successful" | "failed" | null
-  >(null);
+  >(() => (initialPendingTx ? "pending" : null));
+  const [pollingTimedOut, setPollingTimedOut] = useState(false);
+  const [checkingStatus, setCheckingStatus] = useState(false);
+  const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
+
+  const discountConfig = useMemo(
+    () => getHolidayDiscountConfig(holidayPeriod),
+    [holidayPeriod]
+  );
 
   const quote = useMemo(
     () =>
-      calculateUgxBundlePrice(holidayPeriod.base_price_ugx, selectedIds.length),
-    [holidayPeriod.base_price_ugx, selectedIds.length]
-  );
-
-  const detectedNetwork = useMemo(
-    () => detectUgandaNetwork(phoneInput),
-    [phoneInput]
+      calculateUgxBundlePrice(
+        holidayPeriod.base_price_ugx,
+        selectedIds.length,
+        discountConfig
+      ),
+    [holidayPeriod.base_price_ugx, selectedIds.length, discountConfig]
   );
 
   const normalizedPhone = useMemo(
@@ -90,26 +153,35 @@ export function MobileMoneyCheckout({
       attempts += 1;
       if (attempts > 30) {
         clearInterval(timer);
+        if (!cancelled) {
+          setPollingTimedOut(true);
+        }
         return;
       }
 
+      const refreshQuery = attempts % 3 === 0 ? "&refresh=1" : "";
+
       try {
         const res = await fetch(
-          `/api/payments/status?tx_ref=${encodeURIComponent(activeTx.txRef)}`,
+          `/api/payments/status?tx_ref=${encodeURIComponent(
+            activeTx.txRef
+          )}${refreshQuery}`,
           { cache: "no-store" }
         );
         if (!res.ok) return;
-        const data = (await res.json()) as {
-          status?: "pending" | "successful" | "failed";
-        };
+        const data = (await res.json()) as StatusResponse;
         if (cancelled) return;
 
         if (data.status === "successful") {
           setLiveStatus("successful");
+          setPollingTimedOut(false);
+          setStatusFeedback(null);
           clearInterval(timer);
           router.refresh();
         } else if (data.status === "failed") {
           setLiveStatus("failed");
+          setPollingTimedOut(false);
+          setStatusFeedback(data.gatewayMessage ?? null);
           clearInterval(timer);
         }
       } catch {
@@ -122,6 +194,64 @@ export function MobileMoneyCheckout({
       clearInterval(timer);
     };
   }, [activeTx?.txRef, liveStatus, router]);
+
+  function handlePhoneChange(value: string) {
+    setPhoneInput(value);
+    const auto = detectUgandaNetwork(value);
+    if (auto) {
+      setSelectedNetwork(auto);
+    }
+  }
+
+  async function handleManualVerify() {
+    if (!activeTx?.txRef) return;
+    setCheckingStatus(true);
+    setStatusFeedback(null);
+    try {
+      const res = await fetch(
+        `/api/payments/status?tx_ref=${encodeURIComponent(
+          activeTx.txRef
+        )}&refresh=1`,
+        { cache: "no-store" }
+      );
+      const data = (await res.json()) as StatusResponse;
+      if (!res.ok) {
+        setStatusFeedback(data.error || "Unable to verify payment status.");
+        return;
+      }
+
+      if (data.status === "successful") {
+        setLiveStatus("successful");
+        setPollingTimedOut(false);
+        setStatusFeedback(null);
+        router.refresh();
+      } else if (data.status === "failed") {
+        setLiveStatus("failed");
+        setPollingTimedOut(false);
+        setStatusFeedback(
+          data.gatewayMessage ||
+            "The Mobile Money transaction failed or was cancelled."
+        );
+      } else {
+        setStatusFeedback(
+          data.gatewayMessage ||
+            "Still pending on the Mobile Money network. Approve the USSD prompt on your phone, then check again."
+        );
+      }
+    } catch {
+      setStatusFeedback("Network error checking payment status. Try again.");
+    } finally {
+      setCheckingStatus(false);
+    }
+  }
+
+  function handleResetAttempt() {
+    setActiveTx(null);
+    setLiveStatus(null);
+    setPollingTimedOut(false);
+    setStatusFeedback(null);
+    setErrorMsg(null);
+  }
 
   function toggleSubject(subjectId: string) {
     if (lockedSet.has(subjectId)) return;
@@ -136,16 +266,23 @@ export function MobileMoneyCheckout({
   async function handleCheckout(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setErrorMsg(null);
+    setStatusFeedback(null);
+    setPollingTimedOut(false);
 
     if (selectedIds.length === 0) {
       setErrorMsg("Select at least one subject to enroll.");
       return;
     }
 
-    if (!normalizedPhone || !detectedNetwork) {
+    if (!normalizedPhone) {
       setErrorMsg(
-        "Enter a valid MTN (077/078/076) or Airtel (070/075/074) Ugandan phone number."
+        "Enter a valid 10-digit Ugandan mobile number (e.g. 0772 123 456 or +256752 123 456)."
       );
+      return;
+    }
+
+    if (!selectedNetwork) {
+      setErrorMsg("Select MTN MoMo or Airtel Money below your phone number.");
       return;
     }
 
@@ -157,6 +294,7 @@ export function MobileMoneyCheckout({
         body: JSON.stringify({
           subjectIds: selectedIds,
           phoneNumber: normalizedPhone,
+          network: selectedNetwork,
         }),
       });
 
@@ -181,13 +319,17 @@ export function MobileMoneyCheckout({
   return (
     <form onSubmit={handleCheckout} className="grid grid-cols-1 gap-8 lg:grid-cols-12">
       <div className="lg:col-span-7 space-y-5">
-        <div className="rounded-2xl border border-slate-200 bg-white p-6">
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6">
           <h2 className="text-base font-bold text-[#0F172A]">
             1. Select Subjects for {holidayPeriod.name}
           </h2>
           <p className="mt-1 text-xs text-slate-600">
-            Exact UGX bundle discounts (10% / 15% / 25%) are recalculated on the
-            server before triggering your Mobile Money prompt.
+            Exact UGX bundle discounts (
+            {discountConfig.twoSubjectsPercent}% /{" "}
+            {discountConfig.threeSubjectsPercent}% /{" "}
+            {discountConfig.fourSubjectsPercent}% for 2–4 subjects; 1 subject
+            pays standard rate) are recalculated on the server before triggering
+            your Mobile Money prompt.
           </p>
 
           <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -249,7 +391,7 @@ export function MobileMoneyCheckout({
       </div>
 
       <div className="lg:col-span-5">
-        <div className="rounded-2xl border border-slate-200 bg-[#0F172A] p-6 text-white shadow-lg">
+        <div className="rounded-2xl border border-slate-200 bg-[#0F172A] p-5 sm:p-6 text-white shadow-lg lg:sticky lg:top-6">
           <h2 className="text-base font-bold">2. Mobile Money Payment</h2>
 
           <dl className="mt-4 space-y-2 border-b border-slate-800 pb-4 text-sm">
@@ -269,35 +411,72 @@ export function MobileMoneyCheckout({
             </div>
           </dl>
 
-          <div className="mt-4 space-y-2">
-            <label
-              htmlFor="checkout-momo-phone"
-              className="block text-xs font-semibold uppercase tracking-wider text-slate-300"
-            >
-              Ugandan Phone Number
-            </label>
-            <div className="relative">
-              <Phone className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input
-                id="checkout-momo-phone"
-                type="tel"
-                inputMode="tel"
-                required
-                value={phoneInput}
-                onChange={(e) => setPhoneInput(e.target.value)}
-                placeholder="0772 123 456 or 0752 123 456"
-                className="w-full rounded-xl border border-slate-700 bg-slate-900/90 py-2.5 pl-9 pr-28 font-mono text-sm text-white placeholder:text-slate-500 focus:border-[#0D9488] focus:outline-none"
-              />
-              {detectedNetwork === "MTN" && (
-                <span className="absolute right-2 top-1/2 -translate-y-1/2 rounded bg-[#FFCC00] px-2 py-0.5 font-mono text-[11px] font-bold text-[#0F172A]">
+          <div className="mt-4 space-y-3">
+            <div>
+              <label
+                htmlFor="checkout-momo-phone"
+                className="block text-xs font-semibold uppercase tracking-wider text-slate-300"
+              >
+                Ugandan Phone Number
+              </label>
+              <div className="relative mt-2">
+                <Phone className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  id="checkout-momo-phone"
+                  name="tel"
+                  type="tel"
+                  inputMode="tel"
+                  autoComplete="tel"
+                  required
+                  value={phoneInput}
+                  onChange={(e) => handlePhoneChange(e.target.value)}
+                  placeholder="0772 123 456 or 0752 123 456"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-900/90 py-2.5 pl-9 pr-28 font-mono text-sm text-white placeholder:text-slate-500 focus:border-[#0D9488] focus:outline-none"
+                />
+                {selectedNetwork === "MTN" && (
+                  <span className="absolute right-2 top-1/2 -translate-y-1/2 rounded bg-[#FFCC00] px-2 py-0.5 font-mono text-[11px] font-bold text-[#0F172A]">
+                    MTN MoMo
+                  </span>
+                )}
+                {selectedNetwork === "AIRTEL" && (
+                  <span className="absolute right-2 top-1/2 -translate-y-1/2 rounded bg-[#E40000] px-2 py-0.5 font-mono text-[11px] font-bold text-white">
+                    Airtel Money
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div>
+              <div className="mb-1.5 flex items-center justify-between text-[11px] text-slate-400">
+                <span>Mobile Money Network</span>
+                <span className="font-mono">Switch if number is ported</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSelectedNetwork("MTN")}
+                  aria-pressed={selectedNetwork === "MTN"}
+                  className={`rounded-xl border px-3 py-2 text-xs font-bold transition cursor-pointer ${
+                    selectedNetwork === "MTN"
+                      ? "border-[#FFCC00] bg-[#FFCC00] text-[#0F172A]"
+                      : "border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500"
+                  }`}
+                >
                   MTN MoMo
-                </span>
-              )}
-              {detectedNetwork === "AIRTEL" && (
-                <span className="absolute right-2 top-1/2 -translate-y-1/2 rounded bg-[#E40000] px-2 py-0.5 font-mono text-[11px] font-bold text-white">
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedNetwork("AIRTEL")}
+                  aria-pressed={selectedNetwork === "AIRTEL"}
+                  className={`rounded-xl border px-3 py-2 text-xs font-bold transition cursor-pointer ${
+                    selectedNetwork === "AIRTEL"
+                      ? "border-[#E40000] bg-[#E40000] text-white"
+                      : "border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500"
+                  }`}
+                >
                   Airtel Money
-                </span>
-              )}
+                </button>
+              </div>
             </div>
           </div>
 
@@ -309,15 +488,67 @@ export function MobileMoneyCheckout({
           )}
 
           {activeTx && liveStatus === "pending" && (
-            <div className="mt-4 space-y-2 rounded-xl border border-[#FFCC00]/40 bg-[#FFCC00]/10 p-3.5 text-xs text-slate-100">
+            <div className="mt-4 space-y-3 rounded-xl border border-[#FFCC00]/40 bg-[#FFCC00]/10 p-3.5 text-xs text-slate-100">
               <div className="flex items-center gap-2 font-bold text-[#FFCC00]">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                Waiting for USSD PIN Confirmation...
+                {pollingTimedOut ? (
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                ) : (
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                )}
+                {pollingTimedOut
+                  ? "Still Awaiting Mobile Money Confirmation"
+                  : "Waiting for USSD PIN Confirmation..."}
               </div>
-              <p>{activeTx.message}</p>
+              <p>
+                {pollingTimedOut
+                  ? "Automatic polling paused after 2 minutes. If you already approved the prompt on your phone, verify status below or start a new attempt."
+                  : activeTx.message}
+              </p>
               <p className="font-mono text-[11px] text-slate-300">
                 Ref: {activeTx.txRef}
               </p>
+
+              {activeTx.redirectUrl && (
+                <a
+                  href={activeTx.redirectUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#FFCC00] px-3 py-2 font-bold text-[#0F172A] transition hover:bg-amber-300"
+                >
+                  Complete Gateway Authorization
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              )}
+
+              {statusFeedback && (
+                <p className="rounded-lg bg-slate-900/80 px-2.5 py-2 text-[11px] text-slate-200">
+                  {statusFeedback}
+                </p>
+              )}
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={checkingStatus}
+                  onClick={handleManualVerify}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-white/15 px-3 py-2 font-semibold text-white transition hover:bg-white/25 disabled:opacity-60 cursor-pointer"
+                >
+                  {checkingStatus ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  Verify Status
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResetAttempt}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-600 px-3 py-2 font-semibold text-slate-200 transition hover:border-slate-400 hover:text-white cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  New Attempt
+                </button>
+              </div>
             </div>
           )}
 
@@ -337,12 +568,22 @@ export function MobileMoneyCheckout({
           )}
 
           {liveStatus === "failed" && (
-            <div className="mt-4 flex items-start gap-2 rounded-xl border border-red-400/30 bg-red-500/10 p-3 text-xs text-red-200">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#E40000]" />
-              <span>
-                The Mobile Money transaction was cancelled or failed. You can
-                try again.
-              </span>
+            <div className="mt-4 space-y-2 rounded-xl border border-red-400/30 bg-red-500/10 p-3 text-xs text-red-200">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#E40000]" />
+                <span>
+                  {statusFeedback ||
+                    "The Mobile Money transaction was cancelled or failed. You can try again."}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleResetAttempt}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-3 py-1.5 font-semibold text-white transition hover:bg-white/20 cursor-pointer"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Try Again
+              </button>
             </div>
           )}
 

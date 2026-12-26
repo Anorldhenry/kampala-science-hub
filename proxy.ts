@@ -1,11 +1,9 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { getRoleHomePath, isAuthReady } from "@/lib/auth";
-import { ensureSchemaReady, getSql } from "@/lib/db";
+import { isAuthReady } from "@/lib/auth";
 import { SESSION_COOKIE_NAME, verifySessionToken } from "@/lib/session-token";
-import type { UserRole } from "@/types/database";
 
-const PROTECTED_PREFIXES = ["/dashboard", "/checkout", "/teacher", "/admin"];
-const AUTH_PAGES = ["/login", "/signup"];
+const STUDENT_PROTECTED_PREFIXES = ["/dashboard", "/checkout", "/settings"];
+const STAFF_PROTECTED_PREFIXES = ["/teacher", "/admin"];
 
 function matchesPrefix(pathname: string, prefixes: string[]): boolean {
   return prefixes.some(
@@ -13,100 +11,81 @@ function matchesPrefix(pathname: string, prefixes: string[]): boolean {
   );
 }
 
+function rewriteNotFound(request: NextRequest): NextResponse {
+  const response = NextResponse.rewrite(new URL("/__not_found", request.url));
+  response.headers.set("X-Robots-Tag", "noindex, nofollow");
+  return response;
+}
+
+/**
+ * Performs fast optimistic session-cookie checks before protected pages render.
+ * Returns HTTP 404 for unauthenticated or non-staff requests to `/admin` and
+ * `/teacher` so staff routes are never advertised. Authoritative database checks
+ * still run inside every page's `requireRole()` and API's `requireApiRole()`.
+ */
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
-  const isProtected = matchesPrefix(pathname, PROTECTED_PREFIXES);
-  const isAuthPage = matchesPrefix(pathname, AUTH_PAGES);
 
-  if (!isProtected && !isAuthPage) {
-    return NextResponse.next();
-  }
+  const isStaffRoute = matchesPrefix(pathname, STAFF_PROTECTED_PREFIXES);
+  const isStudentRoute = matchesPrefix(pathname, STUDENT_PROTECTED_PREFIXES);
 
-  if (!isAuthReady()) {
-    if (isProtected) {
-      const loginUrl = request.nextUrl.clone();
-      loginUrl.pathname = "/login";
-      loginUrl.searchParams.set("notice", "neon-not-configured");
-      loginUrl.searchParams.set("next", pathname);
-      return NextResponse.redirect(loginUrl);
-    }
+  if (!isStaffRoute && !isStudentRoute) {
     return NextResponse.next();
   }
 
   const token = request.cookies.get(SESSION_COOKIE_NAME)?.value;
-  const session = token ? await verifySessionToken(token) : null;
+  const authReady = isAuthReady();
+  const session = authReady && token ? await verifySessionToken(token) : null;
 
-  if (!session) {
-    if (isProtected) {
-      const loginUrl = request.nextUrl.clone();
-      loginUrl.pathname = "/login";
-      loginUrl.searchParams.set("next", pathname);
-      return NextResponse.redirect(loginUrl);
+  if (isStaffRoute) {
+    if (!authReady || !session) {
+      return rewriteNotFound(request);
     }
-    return NextResponse.next();
-  }
 
-  let role: UserRole | null = null;
-  try {
-    await ensureSchemaReady();
-    const sql = getSql();
-    const rows = await sql`
-      SELECT role
-      FROM public.profiles
-      WHERE id = ${session.userId}
-      LIMIT 1
-    `;
-    const rawRole = rows[0]?.role;
-    if (rawRole === "admin" || rawRole === "teacher" || rawRole === "student") {
-      role = rawRole;
+    if (
+      (pathname === "/admin" || pathname.startsWith("/admin/")) &&
+      session.r !== undefined &&
+      session.r !== "admin"
+    ) {
+      return rewriteNotFound(request);
     }
-  } catch {
-    role = null;
-  }
 
-  if (!role) {
-    const response = isProtected
-      ? NextResponse.redirect(
-          new URL(`/login?next=${encodeURIComponent(pathname)}`, request.url)
-        )
-      : NextResponse.next();
-    response.cookies.set(SESSION_COOKIE_NAME, "", {
-      httpOnly: true,
-      sameSite: "lax",
-      path: "/",
-      secure: process.env.NODE_ENV === "production",
-      maxAge: 0,
-    });
+    if (
+      (pathname === "/teacher" || pathname.startsWith("/teacher/")) &&
+      session.r !== undefined &&
+      session.r !== "teacher" &&
+      session.r !== "admin"
+    ) {
+      return rewriteNotFound(request);
+    }
+
+    const response = NextResponse.next();
+    response.headers.set("X-Robots-Tag", "noindex, nofollow");
     return response;
   }
 
-  if (isAuthPage) {
-    const target = request.nextUrl.clone();
-    target.pathname = getRoleHomePath(role);
-    target.search = "";
-    return NextResponse.redirect(target);
+  if (!authReady) {
+    const loginUrl = request.nextUrl.clone();
+    loginUrl.pathname = "/login";
+    loginUrl.searchParams.set("notice", "neon-not-configured");
+    loginUrl.searchParams.set("next", pathname);
+    const response = NextResponse.redirect(loginUrl);
+    response.headers.set("X-Robots-Tag", "noindex, nofollow");
+    return response;
   }
 
-  if (
-    (pathname === "/admin" || pathname.startsWith("/admin/")) &&
-    role !== "admin"
-  ) {
-    const target = request.nextUrl.clone();
-    target.pathname = getRoleHomePath(role);
-    return NextResponse.redirect(target);
+  if (!session) {
+    const loginUrl = request.nextUrl.clone();
+    loginUrl.pathname = "/login";
+    loginUrl.searchParams.set("next", pathname);
+    const response = NextResponse.redirect(loginUrl);
+    response.headers.set("X-Robots-Tag", "noindex, nofollow");
+    return response;
   }
 
-  if (
-    (pathname === "/teacher" || pathname.startsWith("/teacher/")) &&
-    role !== "teacher" &&
-    role !== "admin"
-  ) {
-    const target = request.nextUrl.clone();
-    target.pathname = "/dashboard";
-    return NextResponse.redirect(target);
-  }
-
-  return NextResponse.next();
+  const response = NextResponse.next();
+  response.headers.set("X-Robots-Tag", "noindex, nofollow");
+  return response;
 }
 
 export const config = {

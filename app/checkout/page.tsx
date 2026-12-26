@@ -5,11 +5,19 @@ import { MobileMoneyCheckout } from "@/components/MobileMoneyCheckout";
 import { PortalHeader } from "@/components/PortalHeader";
 import { requireRole } from "@/lib/auth";
 import { ensureSchemaReady, getSql } from "@/lib/db";
+import { normalizeUgandaPhone } from "@/lib/pricing";
 import { DEFAULT_HOLIDAY_PERIOD, DEFAULT_SUBJECTS } from "@/lib/subjects";
-import type { HolidayPeriod, Subject } from "@/types/database";
+import type { HolidayPeriod, MobileNetwork, Subject } from "@/types/database";
 
-async function CheckoutContent() {
-  const ctx = await requireRole(["student", "teacher", "admin"], "/checkout");
+async function CheckoutContent({
+  searchParams,
+}: {
+  searchParams: Promise<{ subjects?: string; phone?: string }>;
+}) {
+  const [ctx, params] = await Promise.all([
+    requireRole(["student", "teacher", "admin"], "/checkout"),
+    searchParams,
+  ]);
   await ensureSchemaReady();
   const sql = getSql();
 
@@ -21,6 +29,9 @@ async function CheckoutContent() {
         start_date::text,
         end_date::text,
         base_price_ugx,
+        discount_2_percent,
+        discount_3_percent,
+        discount_4_percent,
         is_active
       FROM public.holiday_periods
       WHERE is_active = true
@@ -39,16 +50,75 @@ async function CheckoutContent() {
   const activeSubjects = subjects.length > 0 ? subjects : DEFAULT_SUBJECTS;
 
   let subscribedIds: string[] = [];
+  let initialPendingTx: {
+    txRef: string;
+    amountUgx: number;
+    network: MobileNetwork;
+    phoneNumber: string;
+    subjectIds: string[];
+  } | null = null;
+
   if (period?.id) {
-    const subs = (await sql`
-      SELECT subject_id::text
-      FROM public.subscriptions
-      WHERE student_id = ${ctx.userId}::uuid
-        AND holiday_period_id = ${period.id}::uuid
-        AND status = 'active'
-    `) as { subject_id: string }[];
-    subscribedIds = subs.map((s) => s.subject_id);
+    const [subs, pendingRows] = await Promise.all([
+      sql`
+        SELECT subject_id::text
+        FROM public.subscriptions
+        WHERE student_id = ${ctx.userId}::uuid
+          AND holiday_period_id = ${period.id}::uuid
+          AND status = 'active'
+      `,
+      sql`
+        SELECT
+          tx_ref,
+          amount_ugx,
+          network,
+          phone_number,
+          subject_ids::text[] AS subject_ids
+        FROM public.transactions
+        WHERE student_id = ${ctx.userId}::uuid
+          AND holiday_period_id = ${period.id}::uuid
+          AND status = 'pending'
+          AND created_at >= now() - interval '24 hours'
+        ORDER BY created_at DESC
+        LIMIT 1
+      `,
+    ]);
+
+    subscribedIds = (subs as { subject_id: string }[]).map((s) => s.subject_id);
+    const pending = pendingRows[0] as
+      | {
+          tx_ref: string;
+          amount_ugx: number;
+          network: MobileNetwork;
+          phone_number: string;
+          subject_ids: string[];
+        }
+      | undefined;
+
+    if (
+      pending &&
+      pending.subject_ids.some((id) => !subscribedIds.includes(id))
+    ) {
+      initialPendingTx = {
+        txRef: pending.tx_ref,
+        amountUgx: pending.amount_ugx,
+        network: pending.network,
+        phoneNumber: pending.phone_number,
+        subjectIds: pending.subject_ids,
+      };
+    }
   }
+
+  const unlockedIds = new Set(
+    activeSubjects.filter((s) => !subscribedIds.includes(s.id)).map((s) => s.id)
+  );
+  const preselectedIds = (params.subjects ?? "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter((id) => unlockedIds.has(id));
+
+  const queryPhone = params.phone ? normalizeUgandaPhone(params.phone) : null;
+  const defaultPhone = queryPhone ?? ctx.profile.phone_number;
 
   return (
     <div className="min-h-screen bg-[#F8FAFC]">
@@ -74,14 +144,20 @@ async function CheckoutContent() {
           holidayPeriod={activePeriod}
           subjects={activeSubjects}
           subscribedSubjectIds={subscribedIds}
-          defaultPhone={ctx.profile.phone_number}
+          initialSelectedIds={preselectedIds}
+          defaultPhone={defaultPhone}
+          initialPendingTx={initialPendingTx}
         />
       </main>
     </div>
   );
 }
 
-export default function CheckoutPage() {
+export default function CheckoutPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ subjects?: string; phone?: string }>;
+}) {
   return (
     <Suspense
       fallback={
@@ -90,7 +166,7 @@ export default function CheckoutPage() {
         </div>
       }
     >
-      <CheckoutContent />
+      <CheckoutContent searchParams={searchParams} />
     </Suspense>
   );
 }
